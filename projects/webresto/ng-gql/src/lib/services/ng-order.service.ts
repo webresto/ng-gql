@@ -536,6 +536,12 @@ export class NgOrderService {
    */
   updateOrder(options: {
     data: ScanFormType<OrderForm>['value'];
+    /**
+     * Количество персон (комплектов приборов). Передаётся только явно, а не из `data`:
+     * в форме заказа personsCount приходит с сервера строкой, а серверы без поддержки
+     * InputOrderUpdate.personsCount отклонили бы весь запрос.
+     */
+    personsCount?: number | null;
     loading?: BehaviorSubject<boolean>;
     successCb?: (order: Order) => void;
     errorCb?: (err: unknown) => void;
@@ -552,6 +558,9 @@ export class NgOrderService {
         address: options.data.address,
         pickupPoint: options.data.pickupPoint?.id
       };
+      if (options.personsCount !== undefined) {
+        data.personsCount = options.personsCount;
+      }
 
       this._orderBus.emit({
         event: 'update',

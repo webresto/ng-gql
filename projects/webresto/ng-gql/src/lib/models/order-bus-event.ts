@@ -126,6 +126,8 @@ export interface UpdateOrderInput {
   paymentMethodId?: PaymentMethod['id'] | undefined;
   address: Partial<Address> | undefined;
   pickupPoint: string | undefined;
+  /** Количество персон (комплектов приборов); 0 или null очищает */
+  personsCount?: number | null;
 }
 
 export interface PromoCodeApplyInput {

@@ -59,7 +59,8 @@ export const ORDER_FRAGMENTS = new InjectionToken<ValuesOrBoolean<Order>>('ORDER
         deliveryTimeMinutes: true,
         allowed: true,
         cost: true,
-        message: true
+        message: true,
+        freeDeliveryFrom: true
       },
       promotionUnorderable: true,
       promotionCodeString: true,

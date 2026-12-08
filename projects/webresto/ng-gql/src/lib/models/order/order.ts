@@ -27,6 +27,8 @@ interface OrderDeliveryState {
   allowed: boolean;
   cost: number;
   message: string;
+  /** Сумма корзины, с которой доставка на этот адрес бесплатна; null — порога нет */
+  freeDeliveryFrom?: number | null;
 }
 
 export interface Order<T extends Dish = Dish> extends BaseModelWithCustomData {
