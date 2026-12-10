@@ -6,14 +6,24 @@ import {
   Observable,
   catchError,
   exhaustMap,
+  firstValueFrom,
   map,
   of,
   shareReplay,
   switchMap,
 } from 'rxjs';
 import {
+  AUTH_ATTEMPT_FRAGMENTS,
+  AUTH_METHODS_FRAGMENTS,
+  AuthAttempt,
+  AuthMethods,
+  AuthPurpose,
+  AuthStep,
+  Captcha,
   CaptchaJob,
   CaptchaTask,
+  authCaptchaLabel,
+  isBadCaptchaError,
   InputLocation,
   LoginPayload,
   OTPRequestPayload,
@@ -234,6 +244,164 @@ export class NgGqlUserService {
       payload: data,
       loading,
     });
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Вход и подтверждения, версия 2 (authMethods → authStart → authSubmit / authStatus → authExchange).
+  // Сам цикл (опрос, экраны) — на стороне приложения; здесь только операции сервера.
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Способы входа для цели: провайдеры (identity) — сразу; с login — ещё и способы подтвердить
+   * именно этот номер (их выбирают страна и оператор).
+   */
+  authMethods(purpose: AuthPurpose, login?: string | null): Promise<AuthMethods> {
+    return firstValueFrom(
+      this._requestService
+        .customQuery$<AuthMethods, 'authMethods', {purpose: string; login?: string}>(
+          'authMethods',
+          AUTH_METHODS_FRAGMENTS,
+          {purpose, login: login || undefined},
+          {requiredFields: ['purpose'], fetchPolicy: 'no-cache'},
+        )
+        .pipe(map(data => data.authMethods as AuthMethods)),
+    );
+  }
+
+  /**
+   * Начинает попытку. Вход по номеру передаёт login (капча с меткой authStart:<login> решается здесь),
+   * провайдер — только method. Цель, отличная от login, действует над аккаунтом текущего токена.
+   */
+  authStart(request: {
+    purpose: AuthPurpose;
+    method?: string | null;
+    login?: string | null;
+  }): Promise<AuthAttempt> {
+    const start = (captcha?: Captcha) =>
+      firstValueFrom(
+        this._requestService
+          .customMutation$<AuthAttempt, 'authStart', {purpose: string; method?: string; login?: string; captcha?: Captcha}>(
+            'authStart',
+            AUTH_ATTEMPT_FRAGMENTS,
+            {
+              purpose: request.purpose,
+              method: request.method || undefined,
+              login: request.login || undefined,
+              captcha,
+            },
+            {requiredFields: ['purpose'], fieldsTypeMap: new Map([['captcha', 'Captcha']])},
+          )
+          .pipe(map(data => data.authStart)),
+      );
+    return request.login ? this._withCaptcha(authCaptchaLabel(request.login), start) : start();
+  }
+
+  /** Ответ на шаг (номер или код). Если шаг требует капчу — решается капча с меткой ответа. */
+  authSubmit(request: {
+    id: string;
+    step: Pick<AuthStep, 'id' | 'captchaRequired'>;
+    input: string;
+  }): Promise<AuthAttempt> {
+    const submit = (captcha?: Captcha) =>
+      firstValueFrom(
+        this._requestService
+          .customMutation$<AuthAttempt, 'authSubmit', {id: string; stepId: string; input: string; captcha?: Captcha}>(
+            'authSubmit',
+            AUTH_ATTEMPT_FRAGMENTS,
+            {id: request.id, stepId: request.step.id, input: request.input, captcha},
+            {requiredFields: ['id', 'stepId', 'input'], fieldsTypeMap: new Map([['captcha', 'Captcha']])},
+          )
+          .pipe(map(data => data.authSubmit)),
+      );
+    return request.step.captchaRequired
+      ? this._withCaptcha(authCaptchaLabel(request.input), submit)
+      : submit();
+  }
+
+  /** Состояние попытки сейчас: опрашивается, пока пользователь в боте или звонит. Ничего не отправляет. */
+  authStatus(id: string): Promise<AuthAttempt> {
+    return firstValueFrom(
+      this._requestService
+        .customQuery$<AuthAttempt, 'authStatus', {id: string}>(
+          'authStatus',
+          AUTH_ATTEMPT_FRAGMENTS,
+          {id},
+          {requiredFields: ['id'], fetchPolicy: 'no-cache'},
+        )
+        .pipe(map(data => data.authStatus as AuthAttempt)),
+    );
+  }
+
+  /** Код ещё раз (повторный звонок — новый шаг). */
+  authResend(id: string): Promise<AuthAttempt> {
+    return firstValueFrom(
+      this._requestService
+        .customMutation$<AuthAttempt, 'authResend', {id: string}>('authResend', AUTH_ATTEMPT_FRAGMENTS, {id}, {
+          requiredFields: ['id'],
+        })
+        .pipe(map(data => data.authResend)),
+    );
+  }
+
+  /** Другой способ подтвердить номер («другим способом»). */
+  authSwitch(id: string, method: string): Promise<AuthAttempt> {
+    return firstValueFrom(
+      this._requestService
+        .customMutation$<AuthAttempt, 'authSwitch', {id: string; method: string}>(
+          'authSwitch',
+          AUTH_ATTEMPT_FRAGMENTS,
+          {id, method},
+          {requiredFields: ['id', 'method']},
+        )
+        .pipe(map(data => data.authSwitch)),
+    );
+  }
+
+  /**
+   * Обменивает ticket завершённого входа на JWT и пользователя — и сохраняет их, как это делал login:
+   * токен (action Authorization) и пользователь попадают в хранилище.
+   */
+  authExchange(ticket: string): Promise<UserResponse> {
+    return firstValueFrom(
+      this._requestService
+        .customMutation$<UserResponse, 'authExchange', {ticket: string}>(
+          'authExchange',
+          {
+            user: this._defaultUserFragments,
+            message: {title: true, type: true, message: true},
+            action: {type: true, data: true},
+          } as ValuesOrBoolean<UserResponse>,
+          {ticket},
+          {requiredFields: ['ticket']},
+        )
+        .pipe(
+          map(data => {
+            const response = data.authExchange;
+            const token = response.action?.type === 'Authorization' ? response.action.data?.token : null;
+            if (isValue(response.user)) {
+              this._storage.updateUser(response.user);
+            }
+            if (typeof token === 'string' && token) {
+              this._storage.updateToken(token);
+            }
+            return response;
+          }),
+        ),
+    );
+  }
+
+  /** Операция с решённой капчей метки; отказ "bad captcha" — ещё раз с новой задачей. */
+  private async _withCaptcha<T>(label: string, operation: (captcha: Captcha) => Promise<T>): Promise<T> {
+    const solved = async (): Promise<Captcha> => {
+      const job = await this.captchaGetJob<CaptchaTask>(label);
+      return {id: job.id, solution: String(await this.getCaptchaSolution(job.task))};
+    };
+    try {
+      return await operation(await solved());
+    } catch (error) {
+      if (!isBadCaptchaError(error)) throw error;
+      return operation(await solved());
+    }
   }
 
   async logout(loading?: BehaviorSubject<boolean>): Promise<Response> {
